@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# weights and datasets are large: never commit them
+*.pt
+*.onnx
+models/runs/
+data/raw/*
+data/processed/*
+!data/**/.gitkeep
+
+# generated outputs (keep folder structure; commit selected demo files with `git add -f`)
+outputs/**/*
+!outputs/**/.gitkeep
+!models/visdrone_vehicles_n640.pt

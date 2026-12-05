@@ -1,0 +1,19 @@
+# Ground control points for georeferenced GeoJSON (geo.mode: georeferenced).
+#
+# !! THESE VALUES ARE A SYNTHETIC EXAMPLE FOR TESTING THE MATHS ONLY !!
+# They do NOT describe any real VisDrone clip. To georeference real footage,
+# pick >= 4 (ideally 6+) well-spread points visible in the video (road markings,
+# building corners), and read their true lon/lat from a survey or a basemap
+# (e.g. Google Earth / OpenStreetMap). Pixel coordinates refer to the frame
+# size given below; they are rescaled automatically if the video differs.
+#
+# Assumes the ground is flat and the drone is hovering (static camera).
+image_width: 1920
+image_height: 1080
+max_rmse_m: 5.0
+points:
+  - {pixel: [0, 0],       lonlat: [8.540000, 47.377000]}
+  - {pixel: [1920, 0],    lonlat: [8.541800, 47.377000]}
+  - {pixel: [1920, 1080], lonlat: [8.541800, 47.376000]}
+  - {pixel: [0, 1080],    lonlat: [8.540000, 47.376000]}
+  - {pixel: [960, 540],   lonlat: [8.540900, 47.376500]}

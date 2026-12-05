@@ -1,0 +1,45 @@
+# AerialVision configuration. Every key has a default in src/config.py;
+# anything set here overrides it, and the dashboard/CLI can override this file.
+
+model:
+  weights: models/visdrone_vehicles_n640.pt   # fine-tuned here on VisDrone (see docs/TECHNICAL_REPORT.md §6); use yolov8n.pt for COCO baseline
+  device: auto               # auto | cpu | cuda:0 | mps
+  conf: 0.25                 # detection confidence threshold
+  iou: 0.5                   # NMS IoU threshold
+  imgsz: 960                 # inference size (multiple of 32). Larger = better on small aerial cars, slower
+  half: false                # FP16 (CUDA only)
+
+classes:
+  # Application categories to keep. Pedestrians/people/bicycles are never included.
+  include: [car, van, truck, bus, motorcycle, tricycle]
+
+tracking:                    # ByteTrack parameters
+  track_high_thresh: 0.25
+  track_low_thresh: 0.1
+  new_track_thresh: 0.25
+  track_buffer: 30           # frames to keep a lost track (occlusion handling)
+  match_thresh: 0.8
+  fuse_score: true
+  min_track_frames: 3        # tracks shorter than this are treated as noise, never counted
+
+video:
+  frame_skip: 1              # process every Nth frame (2 = ~2x faster)
+  max_frames: null           # cap for quick tests
+  trail_length: 30           # trajectory points drawn per vehicle
+  write_video: true
+  h264: true                 # re-encode with ffmpeg so browsers can play the output
+
+regions:
+  mode: grid                 # grid | polygons
+  grid: {rows: 2, cols: 2}   # 2x2 -> Upper Left, Upper Right, Lower Left, Lower Right
+  polygons: []               # see configs/regions_example.yaml
+
+counting:
+  entry_debounce_frames: 3   # frames a vehicle must stay in a new region before an entry is recorded
+
+geo:
+  mode: image                # image | georeferenced
+  gcp_file: null             # required for georeferenced, see configs/gcp_example.yaml
+
+output:
+  dir: outputs

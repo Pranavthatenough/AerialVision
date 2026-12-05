@@ -1,0 +1,19 @@
+# Custom polygon regions. Coordinates are normalized (0..1, origin top-left, y down)
+# unless `units: pixel` is given. Points are assigned to the FIRST region that
+# contains them, so put more specific regions first if they overlap.
+#
+# Use with:  python scripts/run_pipeline.py --source clip.mp4 --regions configs/regions_example.yaml
+polygons:
+  - id: R1
+    name: Intersection
+    points: [[0.35, 0.35], [0.65, 0.35], [0.65, 0.65], [0.35, 0.65]]
+  - id: R2
+    name: North Approach
+    points: [[0.35, 0.0], [0.65, 0.0], [0.65, 0.35], [0.35, 0.35]]
+  - id: R3
+    name: South Approach
+    points: [[0.35, 0.65], [0.65, 0.65], [0.65, 1.0], [0.35, 1.0]]
+  - id: R4
+    name: West Approach
+    units: pixel           # pixel example (for a 1920x1080 frame)
+    points: [[0, 378], [672, 378], [672, 702], [0, 702]]

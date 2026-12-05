@@ -1,0 +1,19 @@
+# Install PyTorch FIRST for your hardware (see README "Installation"), e.g.
+#   CPU only:  pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   NVIDIA:    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# then:  pip install -r requirements.txt
+
+ultralytics>=8.3,<9
+opencv-python>=4.9
+numpy>=1.26
+pandas>=2.1
+shapely>=2.0
+geopandas>=0.14
+pyproj>=3.6
+matplotlib>=3.8
+streamlit>=1.50
+pydeck>=0.9
+pyyaml>=6.0
+lap>=0.5            # linear assignment used by ByteTrack
+motmetrics>=1.4     # MOTA / IDF1 / ID switches
+pytest>=8.0
