@@ -4,11 +4,12 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 from pathlib import Path
 
-import cv2
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 import yaml
@@ -39,43 +40,154 @@ st.markdown("""
 
 OUT_DIR = PROJECT_ROOT / "outputs"
 SAMPLES = PROJECT_ROOT / "data" / "samples"
+DEFAULT_POLY_YAML = """polygons:
+  - id: zone_a
+    name: Zone A
+    points: [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]
+  - id: zone_b
+    name: Zone B
+    points: [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]]
+"""
 
 
 # ------------------------------------------------------------------ helpers
-@st.cache_resource(show_spinner="Loading YOLOv8 model...")
-def get_detector(weights: str, device: str, conf: float, iou: float, imgsz: int, include: tuple):
+@st.cache_resource(max_entries=2, show_spinner="Loading YOLOv8 model...")
+def get_detector(weights: str, device: str, conf: float, iou: float, imgsz: int, include: tuple[str, ...]):
     from src.detection.detector import VehicleDetector
 
     return VehicleDetector(weights=weights, conf=conf, iou=iou, imgsz=imgsz, device=device, include=list(include))
 
 
-def first_frame(source: Path):
-    for _, f in FrameSource(source).frames():
-        return f
-    return None
+@st.cache_data(max_entries=4, show_spinner=False)
+def read_source_preview(source_str: str, mtime_ns: int):
+    """Read the first frame and basic video metadata, cached by path and mtime."""
+    source = Path(source_str)
+    fs = FrameSource(source)
+    frame = None
+    for _, f in fs.frames():
+        frame = f
+        break
+    if frame is None:
+        raise EmptyVideoError(f"No readable frames found in {source.name}.")
+    return frame, fs.width, fs.height, fs.fps, fs.n_frames
 
 
-def load_result(summary_path: Path) -> dict:
-    meta = json.loads(summary_path.read_text())
-    return meta
+def persist_upload(uploaded_file, prefix: str, state_key: str) -> Path:
+    """Write an uploaded file to temp storage only when the upload changes."""
+    safe_name = Path(uploaded_file.name).name
+    signature = (safe_name, uploaded_file.size, getattr(uploaded_file, "file_id", None))
+    cached = st.session_state.get(state_key)
+    target = Path(tempfile.gettempdir()) / f"{prefix}{safe_name}"
+    if cached != (signature, str(target)) or not target.exists():
+        target.write_bytes(uploaded_file.getvalue())
+        st.session_state[state_key] = (signature, str(target))
+    return target
 
 
-def past_runs():
-    return sorted((OUT_DIR / "reports").glob("*_summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+def load_result(summary_path: Path) -> dict | None:
+    try:
+        return json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        st.warning(f"Could not load run summary `{summary_path.name}`: {e}")
+        return None
+
+
+def past_runs() -> list[Path]:
+    reports_dir = OUT_DIR / "reports"
+    if not reports_dir.exists():
+        return []
+    return sorted(reports_dir.glob("*_summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def safe_read_csv(path_str: str | None) -> pd.DataFrame:
+    if not path_str:
+        return pd.DataFrame()
+    path = Path(path_str)
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except (OSError, pd.errors.EmptyDataError):
+        return pd.DataFrame()
+
+
+def render_plot(container, fig, empty_msg: str | None = None) -> None:
+    if fig is None:
+        if empty_msg:
+            container.info(empty_msg)
+        return
+    try:
+        container.pyplot(fig, width="stretch")
+    finally:
+        plt.close(fig)
+
+
+def open_polygon_points(points: list) -> list:
+    """Drop the closing vertex only if the ring is explicitly closed."""
+    if len(points) > 1 and points[0] == points[-1]:
+        return points[:-1]
+    return points
+
+
+def polygon_area(points: list) -> float:
+    if len(points) < 3:
+        return 0.0
+    try:
+        return float(Polygon(points).area)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def pluralize_category(cat: str) -> str:
+    label = cat.capitalize()
+    if label.endswith(("s", "x", "z", "ch", "sh")):
+        return f"{label}es"
+    return f"{label}s"
+
+
+def geojson_center(fc: dict) -> tuple[float, float] | None:
+    lons: list[float] = []
+    lats: list[float] = []
+    for feat in fc.get("features", []):
+        geom = feat.get("geometry") or {}
+        coords = geom.get("coordinates") or []
+        gtype = geom.get("type")
+        rings = coords if gtype == "Polygon" else [r for poly in coords for r in poly] if gtype == "MultiPolygon" else []
+        for ring in rings:
+            for pt in open_polygon_points(ring):
+                if len(pt) >= 2:
+                    lons.append(float(pt[0]))
+                    lats.append(float(pt[1]))
+    if not lons:
+        return None
+    return sum(lons) / len(lons), sum(lats) / len(lats)
 
 
 # ------------------------------------------------------------------ sidebar
 base_cfg = load_config()
 with st.sidebar:
     st.markdown("### ⚙️ Detection")
-    weights = st.text_input("Model weights", base_cfg["model"]["weights"],
-                            help="yolov8n.pt / yolov8s.pt (COCO) or your fine-tuned best.pt")
+    weights = st.text_input(
+        "Model weights",
+        base_cfg["model"]["weights"],
+        help="yolov8n.pt / yolov8s.pt (COCO) or your fine-tuned best.pt",
+    )
     conf = st.slider("Confidence threshold", 0.05, 0.95, float(base_cfg["model"]["conf"]), 0.05)
     iou = st.slider("NMS IoU threshold", 0.1, 0.9, float(base_cfg["model"]["iou"]), 0.05)
-    imgsz = st.select_slider("Inference size (px)", [480, 640, 800, 960, 1120, 1280, 1536],
-                             int(base_cfg["model"]["imgsz"]))
-    device = st.selectbox("Device", ["auto", "cpu", "cuda:0", "mps"])
+
+    base_imgsz = int(base_cfg["model"]["imgsz"])
+    imgsz_options = sorted({480, 640, 800, 960, 1120, 1280, 1536, base_imgsz})
+    imgsz = st.select_slider("Inference size (px)", imgsz_options, value=base_imgsz)
+
+    device_options = ["auto", "cpu", "cuda:0", "mps"]
+    base_device = base_cfg["model"].get("device", "auto")
+    if base_device not in device_options:
+        device_options.append(base_device)
+    device = st.selectbox("Device", device_options, index=device_options.index(base_device))
+
     include = st.multiselect("Vehicle classes", list(VEHICLE_CATEGORIES), base_cfg["classes"]["include"])
+    if not include:
+        st.caption("No classes selected — all vehicle classes will be included.")
 
     st.markdown("### 🎯 Tracking (ByteTrack)")
     track_buffer = st.slider("Occlusion buffer (frames)", 5, 120, int(base_cfg["tracking"]["track_buffer"]))
@@ -94,10 +206,14 @@ with st.sidebar:
         cols = c2.number_input("Cols", 1, 6, int(base_cfg["regions"]["grid"]["cols"]))
         region_cfg = {"mode": "grid", "grid": {"rows": int(rows), "cols": int(cols)}}
     else:
-        default_poly = (PROJECT_ROOT / "configs" / "regions_example.yaml").read_text()
+        poly_example = PROJECT_ROOT / "configs" / "regions_example.yaml"
+        default_poly = poly_example.read_text(encoding="utf-8") if poly_example.exists() else DEFAULT_POLY_YAML
         poly_text = st.text_area("Polygons (YAML, normalized 0-1)", default_poly, height=260)
         try:
-            region_cfg = {"mode": "polygons", "polygons": yaml.safe_load(poly_text)["polygons"]}
+            parsed = yaml.safe_load(poly_text)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("polygons"), list) or not parsed["polygons"]:
+                raise ValueError("YAML must contain a non-empty 'polygons' list.")
+            region_cfg = {"mode": "polygons", "polygons": parsed["polygons"]}
         except Exception as e:  # noqa: BLE001
             st.error(f"Invalid polygon YAML: {e}")
             region_cfg = None
@@ -107,14 +223,17 @@ with st.sidebar:
     gcp_path = None
     if geo_mode.startswith("Geo"):
         gcp_up = st.file_uploader("Ground control points (.yaml/.json)", type=["yaml", "yml", "json"])
-        st.caption("≥4 pixel↔lon/lat pairs. See configs/gcp_example.yaml. Without GCPs no GPS "
-                   "coordinates are produced.")
+        st.caption(
+            "≥4 pixel↔lon/lat pairs. See configs/gcp_example.yaml. Without GCPs no GPS "
+            "coordinates are produced."
+        )
         if gcp_up is not None:
-            gcp_path = Path(tempfile.gettempdir()) / f"aerialvision_{gcp_up.name}"
-            gcp_path.write_bytes(gcp_up.getvalue())
+            gcp_path = persist_upload(gcp_up, "aerialvision_gcp_", "_cached_gcp")
+        else:
+            st.warning("Upload a GCP file to enable WGS84 output; otherwise runs use image space.")
 
 overrides = {
-    "model": {"weights": weights, "conf": conf, "iou": iou, "imgsz": int(imgsz), "device": device},
+    "model": {"weights": weights.strip(), "conf": conf, "iou": iou, "imgsz": int(imgsz), "device": device},
     "classes": {"include": include or list(VEHICLE_CATEGORIES)},
     "tracking": {"track_buffer": int(track_buffer), "min_track_frames": int(min_track)},
     "counting": {"entry_debounce_frames": int(debounce)},
@@ -126,15 +245,19 @@ if region_cfg:
 
 # -------------------------------------------------------------------- header
 st.markdown('<p class="av-title">🛰️ AerialVision</p>', unsafe_allow_html=True)
-st.markdown('<p class="av-sub">Drone-based vehicle detection (YOLOv8) · multi-object tracking (ByteTrack) · '
-            'spatial & geospatial analytics</p>', unsafe_allow_html=True)
+st.markdown(
+    '<p class="av-sub">Drone-based vehicle detection (YOLOv8) · multi-object tracking (ByteTrack) · '
+    "spatial & geospatial analytics</p>",
+    unsafe_allow_html=True,
+)
 
 if "meta" not in st.session_state:
     runs = past_runs()
     st.session_state.meta = load_result(runs[0]) if runs else None
 
 tab_ov, tab_vid, tab_sp, tab_geo, tab_an = st.tabs(
-    ["📊 Overview", "🎬 Video Analysis", "🗺️ Spatial Analytics", "🌐 GeoJSON Export", "📈 Analytics"])
+    ["📊 Overview", "🎬 Video Analysis", "🗺️ Spatial Analytics", "🌐 GeoJSON Export", "📈 Analytics"]
+)
 
 # ------------------------------------------------------------ VIDEO ANALYSIS
 with tab_vid:
@@ -142,71 +265,93 @@ with tab_vid:
     with left:
         st.subheader("1 · Input footage")
         up = st.file_uploader("Upload drone video", type=[e.strip(".") for e in VIDEO_EXTS])
-        samples = sorted(p for p in SAMPLES.glob("*") if p.suffix.lower() in VIDEO_EXTS)
+        samples = sorted(p for p in SAMPLES.glob("*") if p.suffix.lower() in VIDEO_EXTS) if SAMPLES.exists() else []
         sample = st.selectbox("…or pick a sample from data/samples", ["—"] + [p.name for p in samples])
         seq_dir = st.text_input("…or a folder of frames (e.g. a VisDrone-MOT sequence)", "")
-        source = None
+
+        source: Path | None = None
         if up is not None:
-            tmp = Path(tempfile.gettempdir()) / f"aerialvision_upload_{up.name}"
-            tmp.write_bytes(up.getvalue())
-            source = tmp
+            source = persist_upload(up, "aerialvision_upload_", "_cached_video")
         elif sample != "—":
             source = SAMPLES / sample
         elif seq_dir.strip():
-            source = Path(seq_dir.strip())
+            source = Path(seq_dir.strip()).expanduser()
 
         if source is not None and region_cfg:
             try:
-                fs = FrameSource(source)
-                f0 = first_frame(source)
+                if not source.exists():
+                    raise FileNotFoundError(f"Path not found: {source}")
+                f0, w, h, fps, n_frames = read_source_preview(str(source), source.stat().st_mtime_ns)
                 cfg_prev = load_config(None, overrides)
-                rm = RegionManager.from_config(cfg_prev, fs.width, fs.height)
-                st.image(viz.region_preview(f0, rm), caption=f"{fs.width}×{fs.height} · {fs.fps:.1f} fps · "
-                         f"{fs.n_frames or '?'} frames · region preview", width="stretch")
-            except (FileNotFoundError, EmptyVideoError, ValueError) as e:
+                rm = RegionManager.from_config(cfg_prev, w, h)
+                st.image(
+                    viz.region_preview(f0, rm),
+                    caption=f"{w}×{h} · {fps:.1f} fps · {n_frames or '?'} frames · region preview",
+                    width="stretch",
+                )
+            except (FileNotFoundError, EmptyVideoError, ValueError, OSError) as e:
                 st.error(f"Cannot use this input: {e}")
                 source = None
-        run = st.button("▶ Start processing", type="primary", disabled=source is None or region_cfg is None,
-                        width="stretch")
+
+        run = st.button(
+            "▶ Start processing",
+            type="primary",
+            disabled=source is None or region_cfg is None or not weights.strip(),
+            width="stretch",
+        )
 
     with right:
         st.subheader("2 · Annotated output")
         if run and source is not None:
             try:
                 cfg = load_config(None, overrides)
-                det = get_detector(cfg["model"]["weights"], cfg["model"]["device"], cfg["model"]["conf"],
-                                   cfg["model"]["iou"], cfg["model"]["imgsz"], tuple(cfg["classes"]["include"]))
+                det = get_detector(
+                    cfg["model"]["weights"],
+                    cfg["model"]["device"],
+                    cfg["model"]["conf"],
+                    cfg["model"]["iou"],
+                    cfg["model"]["imgsz"],
+                    tuple(cfg["classes"]["include"]),
+                )
                 bar = st.progress(0.0, text="Starting…")
 
-                def cb(i, n, fps):
+                def cb(i: int, n: int | None, fps: float) -> None:
                     if n:
-                        bar.progress(min(i / n, 1.0), text=f"Frame {i}/{n} · {fps:.1f} processed fps")
+                        frac = max(0.0, min(i / n, 1.0))
+                        bar.progress(frac, text=f"Frame {i}/{n} · {fps:.1f} processed fps")
+                    else:
+                        bar.progress(0.0, text=f"Frame {i} · {fps:.1f} processed fps")
 
-                vid = source.stem.replace("aerialvision_upload_", "")
+                vid = source.stem.removeprefix("aerialvision_upload_")
                 res = Pipeline(cfg, detector=det).run(source, OUT_DIR, vid, cb)
                 bar.progress(1.0, text=f"Done in {res.processing_time_s}s ({res.processing_fps} fps on {res.device})")
-                for w in res.warnings:
-                    st.warning(w)
+                for w_msg in res.warnings:
+                    st.warning(w_msg)
                 st.session_state.meta = load_result(Path(res.paths["summary_json"]))
                 st.success(f"Processed {res.frames_processed} frames. {res.summary['unique_vehicles']} unique vehicles.")
             except (FileNotFoundError, EmptyVideoError, ValueError) as e:
                 st.error(str(e))
             except Exception as e:  # noqa: BLE001
                 st.exception(e)
+
         meta = st.session_state.meta
-        if meta and meta["paths"].get("video") and Path(meta["paths"]["video"]).exists():
-            st.video(str(meta["paths"]["video"]))
+        video_path = Path(meta["paths"]["video"]) if meta and meta.get("paths", {}).get("video") else None
+        if video_path and video_path.exists():
+            st.video(str(video_path))
             st.caption(f"Run: **{meta['video_id']}** · {meta['processed_at']}")
         elif not run:
             st.info("Upload a video and press **Start processing**.")
 
     runs = past_runs()
     if runs:
+        run_map = {p.name.removesuffix("_summary.json"): p for p in runs}
         with st.expander("Load a previous run"):
-            choice = st.selectbox("Saved runs", [p.name.replace("_summary.json", "") for p in runs])
+            choice = st.selectbox("Saved runs", list(run_map))
             if st.button("Load"):
-                st.session_state.meta = load_result(OUT_DIR / "reports" / f"{choice}_summary.json")
-                st.rerun()
+                loaded = load_result(run_map[choice])
+                if loaded is not None:
+                    st.session_state.meta = loaded
+                    st.rerun()
 
 meta = st.session_state.meta
 
@@ -216,29 +361,44 @@ with tab_ov:
         st.info("No results yet. Process a video in **Video Analysis**.")
     else:
         s = meta["summary"]
-        cc = s["class_counts"]
-        is_geo = meta["config"]["geo"]["mode"] == "georeferenced"
-        st.markdown(f"**Video:** `{meta['video_id']}` &nbsp; "
-                    f"<span class='av-badge {'av-geo' if is_geo else 'av-img'}'>"
-                    f"{'WGS84 georeferenced' if is_geo else 'Image-space coordinates (not GPS)'}</span>",
-                    unsafe_allow_html=True)
+        cc = s.get("class_counts", {})
+        is_geo = meta.get("config", {}).get("geo", {}).get("mode") == "georeferenced"
+        st.markdown(
+            f"**Video:** `{meta['video_id']}` &nbsp; "
+            f"<span class='av-badge {'av-geo' if is_geo else 'av-img'}'>"
+            f"{'WGS84 georeferenced' if is_geo else 'Image-space coordinates (not GPS)'}</span>",
+            unsafe_allow_html=True,
+        )
         c = st.columns(4)
         c[0].metric("Unique vehicles", s["unique_vehicles"], help="Distinct track IDs (Mode 1)")
         c[1].metric("Region entry events", s["total_entry_events"], help="Mode 2: every entry, re-entries included")
         c[2].metric("Spatial regions", len(s["regions"]))
-        c[3].metric("Processing time", f"{meta['processing_time_s']} s",
-                    help=f"{meta['processing_fps']} processed fps on {meta['device']}")
-        c = st.columns(6)
-        for col, cat in zip(c, VEHICLE_CATEGORIES):
-            col.metric(cat.capitalize() + ("s" if cat != "bus" else "es"), cc.get(cat, 0))
-        st.caption(f"{meta['frames_processed']} of {meta['frames_read']} frames processed · "
-                   f"{meta['width']}×{meta['height']} @ {meta['source_fps']} fps · "
-                   f"{s['tracks_filtered_as_noise']} short tracks (< {meta['config']['tracking']['min_track_frames']} "
-                   f"frames) excluded as noise · model `{meta['config']['model']['weights']}`")
-        st.info("**Unique vehicles** counts each tracking ID once. **Entry events** count every time a vehicle "
-                "enters a region, so a vehicle that leaves and returns is counted again there. A vehicle that "
-                "crosses several regions counts once in each, so per-region unique counts can add up to more "
-                "than the video total.")
+        c[3].metric(
+            "Processing time",
+            f"{meta['processing_time_s']} s",
+            help=f"{meta['processing_fps']} processed fps on {meta['device']}",
+        )
+
+        cats = list(VEHICLE_CATEGORIES)
+        for start in range(0, len(cats), 6):
+            row_cats = cats[start : start + 6]
+            cols = st.columns(len(row_cats))
+            for col, cat in zip(cols, row_cats):
+                col.metric(pluralize_category(cat), cc.get(cat, 0))
+
+        st.caption(
+            f"{meta['frames_processed']} of {meta['frames_read']} frames processed · "
+            f"{meta['width']}×{meta['height']} @ {meta['source_fps']} fps · "
+            f"{s['tracks_filtered_as_noise']} short tracks "
+            f"(< {meta['config']['tracking']['min_track_frames']} frames) excluded as noise · "
+            f"model `{meta['config']['model']['weights']}`"
+        )
+        st.info(
+            "**Unique vehicles** counts each tracking ID once. **Entry events** count every time a vehicle "
+            "enters a region, so a vehicle that leaves and returns is counted again there. A vehicle that "
+            "crosses several regions counts once in each, so per-region unique counts can add up to more "
+            "than the video total."
+        )
 
 # ------------------------------------------------------- SPATIAL ANALYTICS
 with tab_sp:
@@ -247,68 +407,154 @@ with tab_sp:
     else:
         names = {r["region_id"]: r["region_name"] for r in meta["regions"]}
         df = viz.region_frame(meta["summary"], names)
-        area = {r["region_id"]: Polygon(r["polygon_norm"]).area for r in meta["regions"]}
+        area = {r["region_id"]: polygon_area(r["polygon_norm"]) for r in meta["regions"]}
         df["area_fraction"] = df["region_id"].map(area)
+
         c1, c2 = st.columns([1.2, 1])
         with c1:
             try:
                 src = Path(meta["source"])
-                f0 = first_frame(src)
-                rm = RegionManager([{"id": r["region_id"], "name": r["region_name"], "points": r["polygon_norm"][:-1]}
-                                    for r in meta["regions"]], meta["width"], meta["height"])
-                st.image(viz.region_preview(f0, rm, meta["summary"]), width="stretch",
-                         caption="Region boundaries with unique / entry counts")
+                if not src.exists():
+                    raise FileNotFoundError
+                f0, *_ = read_source_preview(str(src), src.stat().st_mtime_ns)
+                rm = RegionManager(
+                    [
+                        {
+                            "id": r["region_id"],
+                            "name": r["region_name"],
+                            "points": open_polygon_points(r["polygon_norm"]),
+                        }
+                        for r in meta["regions"]
+                    ],
+                    meta["width"],
+                    meta["height"],
+                )
+                st.image(
+                    viz.region_preview(f0, rm, meta["summary"]),
+                    width="stretch",
+                    caption="Region boundaries with unique / entry counts",
+                )
             except Exception:  # noqa: BLE001
                 st.caption("Source footage no longer available for preview.")
         with c2:
-            st.pyplot(viz.plot_region_counts(df), width="stretch")
-            st.pyplot(viz.plot_density(df), width="stretch")
-        show = df.drop(columns=[c for c in df.columns if c.endswith("_count") and c.split("_")[0] in VEHICLE_CATEGORIES
-                                and df[c].sum() == 0])
-        st.dataframe(show, width="stretch", hide_index=True)
+            if not df.empty:
+                render_plot(c2, viz.plot_region_counts(df))
+                render_plot(c2, viz.plot_density(df))
+            else:
+                c2.info("No region statistics available.")
+
+        empty_class_cols = [
+            col
+            for col in df.columns
+            if col.endswith("_count") and col.split("_")[0] in VEHICLE_CATEGORIES and df[col].sum() == 0
+        ]
+        st.dataframe(df.drop(columns=empty_class_cols), width="stretch", hide_index=True)
 
 # ---------------------------------------------------------- GEOJSON EXPORT
 with tab_geo:
     if not meta:
         st.info("No results yet.")
     else:
-        p = meta["paths"]
-        fc = json.loads(Path(p["geojson"]).read_text())
-        av = fc.get("aerialvision", {})
-        if av.get("coordinate_space") == "WGS84":
-            g = av["georeferencing"]
-            st.success(f"Georeferenced to WGS84 (EPSG:4326) from {g['n_gcps']} ground control points · "
-                       f"reprojection RMSE {g['rmse_m']} m")
-            if g.get("warning"):
-                st.warning(g["warning"])
-            import pydeck as pdk
-
-            lon = sum(fc["features"][0]["geometry"]["coordinates"][0][i][0] for i in range(4)) / 4
-            lat = sum(fc["features"][0]["geometry"]["coordinates"][0][i][1] for i in range(4)) / 4
-            st.pydeck_chart(pdk.Deck(
-                layers=[pdk.Layer("GeoJsonLayer", fc, pickable=True, stroked=True, filled=True,
-                                  get_fill_color="[42, 111, 219, 40 + properties.unique_vehicle_count * 8]",
-                                  get_line_color=[42, 111, 219], line_width_min_pixels=2)],
-                initial_view_state=pdk.ViewState(longitude=lon, latitude=lat, zoom=17),
-                tooltip={"text": "{region_name}\nunique: {unique_vehicle_count}\nentries: {region_entry_count}"}))
+        p = meta.get("paths", {})
+        geo_file = Path(p["geojson"]) if p.get("geojson") else None
+        if not geo_file or not geo_file.exists():
+            st.error("GeoJSON output file is missing for this run.")
         else:
-            st.warning("**Image-space GeoJSON.** Coordinates are normalized image positions "
-                       "(x = u/width, y = v/height, origin top-left). They are *not* GPS coordinates; a GIS "
-                       "viewer will draw them near 0°,0°, which is meaningless. Upload ground control points "
-                       "in the sidebar to export true WGS84 coordinates.")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.download_button("⬇ GeoJSON", Path(p["geojson"]).read_bytes(), Path(p["geojson"]).name,
-                           "application/geo+json", width="stretch")
-        c2.download_button("⬇ Tracking CSV", Path(p["tracks_csv"]).read_bytes(), Path(p["tracks_csv"]).name,
-                           "text/csv", width="stretch")
-        c3.download_button("⬇ Region stats CSV", Path(p["regions_csv"]).read_bytes(), Path(p["regions_csv"]).name,
-                           "text/csv", width="stretch")
-        if p.get("video") and Path(p["video"]).exists():
-            c4.download_button("⬇ Annotated video", Path(p["video"]).read_bytes(), Path(p["video"]).name,
-                               "video/mp4", width="stretch")
-        v = meta.get("geojson_validation", {})
-        st.caption(f"Validated with GeoPandas/Shapely: {v.get('n_features')} polygons, all valid = {v.get('all_valid')}")
-        st.json(fc, expanded=False)
+            fc = json.loads(geo_file.read_text(encoding="utf-8"))
+            av = fc.get("aerialvision", {})
+            if av.get("coordinate_space") == "WGS84":
+                g = av.get("georeferencing", {})
+                st.success(
+                    f"Georeferenced to WGS84 (EPSG:4326) from {g.get('n_gcps', '?')} ground control points · "
+                    f"reprojection RMSE {g.get('rmse_m', '?')} m"
+                )
+                if g.get("warning"):
+                    st.warning(g["warning"])
+
+                center = geojson_center(fc)
+                if center is not None:
+                    try:
+                        import pydeck as pdk
+
+                        fc_map = copy.deepcopy(fc)
+                        for feat in fc_map.get("features", []):
+                            props = feat.setdefault("properties", {})
+                            cnt = int(props.get("unique_vehicle_count", 0))
+                            props["_fill_alpha"] = min(220, 40 + cnt * 8)
+
+                        lon, lat = center
+                        st.pydeck_chart(
+                            pdk.Deck(
+                                layers=[
+                                    pdk.Layer(
+                                        "GeoJsonLayer",
+                                        fc_map,
+                                        pickable=True,
+                                        stroked=True,
+                                        filled=True,
+                                        get_fill_color="[42, 111, 219, properties._fill_alpha]",
+                                        get_line_color=[42, 111, 219],
+                                        line_width_min_pixels=2,
+                                    )
+                                ],
+                                initial_view_state=pdk.ViewState(longitude=lon, latitude=lat, zoom=17),
+                                tooltip={
+                                    "text": "{region_name}\nunique: {unique_vehicle_count}\nentries: {region_entry_count}"
+                                },
+                            )
+                        )
+                    except ImportError:
+                        st.info("Install `pydeck` to preview georeferenced polygons on an interactive map.")
+            else:
+                st.warning(
+                    "**Image-space GeoJSON.** Coordinates are normalized image positions "
+                    "(x = u/width, y = v/height, origin top-left). They are *not* GPS coordinates; a GIS "
+                    "viewer will draw them near 0°,0°, which is meaningless. Upload ground control points "
+                    "in the sidebar to export true WGS84 coordinates."
+                )
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.download_button(
+                "⬇ GeoJSON",
+                geo_file.read_bytes(),
+                geo_file.name,
+                "application/geo+json",
+                width="stretch",
+            )
+            tracks_file = Path(p["tracks_csv"]) if p.get("tracks_csv") else None
+            if tracks_file and tracks_file.exists():
+                c2.download_button(
+                    "⬇ Tracking CSV",
+                    tracks_file.read_bytes(),
+                    tracks_file.name,
+                    "text/csv",
+                    width="stretch",
+                )
+            regions_file = Path(p["regions_csv"]) if p.get("regions_csv") else None
+            if regions_file and regions_file.exists():
+                c3.download_button(
+                    "⬇ Region stats CSV",
+                    regions_file.read_bytes(),
+                    regions_file.name,
+                    "text/csv",
+                    width="stretch",
+                )
+            video_file = Path(p["video"]) if p.get("video") else None
+            if video_file and video_file.exists():
+                c4.download_button(
+                    "⬇ Annotated video",
+                    video_file.read_bytes(),
+                    video_file.name,
+                    "video/mp4",
+                    width="stretch",
+                )
+
+            v = meta.get("geojson_validation", {})
+            st.caption(
+                f"Validated with GeoPandas/Shapely: {v.get('n_features', '?')} polygons, "
+                f"all valid = {v.get('all_valid', '?')}"
+            )
+            st.json(fc, expanded=False)
 
 # --------------------------------------------------------------- ANALYTICS
 with tab_an:
@@ -318,30 +564,37 @@ with tab_an:
         s = meta["summary"]
         names = {r["region_id"]: r["region_name"] for r in meta["regions"]}
         df = viz.region_frame(s, names)
+
         c1, c2 = st.columns(2)
-        c1.pyplot(viz.plot_region_counts(df), width="stretch")
-        c2.pyplot(viz.plot_class_distribution(s["class_counts"]), width="stretch")
+        render_plot(c1, viz.plot_region_counts(df) if not df.empty else None, "No region counts available.")
+        render_plot(c2, viz.plot_class_distribution(s["class_counts"]))
+
         c1, c2 = st.columns(2)
-        c1.pyplot(viz.plot_region_class_stack(df), width="stretch")
-        entries = pd.read_csv(meta["paths"]["entries_csv"])
-        fig = viz.plot_entries_over_time(entries, list(s["regions"]))
-        if fig is not None:
-            c2.pyplot(fig, width="stretch")
-        else:
-            c2.info("No entry events recorded.")
-        tracks = pd.read_csv(meta["paths"]["tracks_csv"])
+        render_plot(c1, viz.plot_region_class_stack(df) if not df.empty else None, "No region class breakdown available.")
+        entries = safe_read_csv(meta.get("paths", {}).get("entries_csv"))
+        fig_entries = viz.plot_entries_over_time(entries, list(s["regions"])) if not entries.empty else None
+        render_plot(c2, fig_entries, "No entry events recorded.")
+
+        tracks = safe_read_csv(meta.get("paths", {}).get("tracks_csv"))
         if not tracks.empty:
             c1, c2 = st.columns([1.2, 1])
-            c1.pyplot(viz.plot_trajectories(tracks, meta["width"], meta["height"]), width="stretch")
+            render_plot(c1, viz.plot_trajectories(tracks, meta["width"], meta["height"]))
             with c2:
                 st.markdown("**Entry statistics by transition**")
                 if not entries.empty:
-                    tr = (entries.fillna({"from_region": "(first seen)"})
-                          .groupby(["from_region", "region_id"]).size().reset_index(name="entries")
-                          .sort_values("entries", ascending=False))
+                    tr = (
+                        entries.fillna({"from_region": "(first seen)"})
+                        .groupby(["from_region", "region_id"])
+                        .size()
+                        .reset_index(name="entries")
+                        .sort_values("entries", ascending=False)
+                    )
                     st.dataframe(tr, hide_index=True, width="stretch")
-                dwell = tracks.groupby("track_id").agg(frames=("frame", "count"),
-                                                      category=("category", lambda x: x.mode().iat[0]))
+                else:
+                    st.caption("No region transitions recorded.")
+
+                dwell = tracks.groupby("track_id")["frame"].count()
                 st.markdown("**Track length (processed frames)**")
-                st.dataframe(dwell["frames"].describe().round(1).to_frame().T, hide_index=True,
-                             width="stretch")
+                st.dataframe(dwell.describe().round(1).to_frame(name="frames").T, hide_index=True, width="stretch")
+        else:
+            st.info("No tracking records available for this run.")
